@@ -31,6 +31,12 @@ You can also install it as a CLI and run:
 repoinspector /path/to/project
 ```
 
+On Windows, the same command works with native paths such as:
+
+```powershell
+repoinspector C:\Users\you\Projects\sample-repo --gui
+```
+
 For an editable install you can use from any terminal session:
 
 ```bash
@@ -43,6 +49,14 @@ On macOS with the Homebrew-managed Python shown in this repo, you may need:
 python3 -m pip install --user --break-system-packages -e /absolute/path/to/repo-inspector
 export PATH="$HOME/Library/Python/3.14/bin:$PATH"
 ```
+
+On Windows, an editable install is typically:
+
+```powershell
+py -m pip install --user -e C:\absolute\path\to\repo-inspector
+```
+
+If `repoinspector` is not immediately available, ensure your Python user `Scripts` directory is on `PATH`.
 
 After that, you can run:
 
@@ -85,3 +99,8 @@ Combine live watching with the GUI dashboard:
 ```bash
 python -m repoinspector /path/to/project --gui --watch
 ```
+
+Windows notes:
+
+- RepoInspector normalizes report paths internally, so markdown and JSON output stay consistent even when source files are scanned from Windows paths with backslashes.
+- Git metadata collection uses a cross-platform subprocess strategy and will gracefully skip git details if `git` is not installed or not available on `PATH`.

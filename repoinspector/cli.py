@@ -8,13 +8,15 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import tokenize
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 IGNORED_DIRECTORIES = {".git", "__pycache__", "node_modules"}
 SUPPORTED_EXTENSIONS = {
@@ -67,6 +69,8 @@ SCRIPT_IMPORT_PATTERNS = [
     re.compile(r"""import\(\s*["']([^"']+)["']\s*\)"""),
 ]
 LOGGER = logging.getLogger(__name__)
+UI_FONT_FAMILY = "Segoe UI" if os.name == "nt" else "Helvetica Neue"
+UI_MONO_FAMILY = "Consolas" if os.name == "nt" else "Menlo"
 
 
 @dataclass(slots=True)
@@ -284,9 +288,12 @@ def build_project_report(root: Path) -> ProjectReport:
     """Build a full project report for a target root."""
 
     context = build_scan_context(root)
-    source_files = sorted(iter_source_files(context), key=lambda path: path.as_posix())
+    source_files = sorted(
+        iter_source_files(context),
+        key=lambda path: to_report_path(path.relative_to(root)),
+    )
     known_source_files = {
-        path.relative_to(root).as_posix(): path
+        to_report_path(path.relative_to(root)): path
         for path in source_files
     }
     analyses = [
@@ -296,7 +303,7 @@ def build_project_report(root: Path) -> ProjectReport:
     processed_files = [analysis for analysis in analyses if analysis.error is None]
     skipped_files = [
         SkippedFile(
-            path=analysis.path.as_posix(),
+            path=to_report_path(analysis.path),
             language=analysis.language,
             error=analysis.error or "Unknown analysis error.",
         )
@@ -308,7 +315,7 @@ def build_project_report(root: Path) -> ProjectReport:
         key=lambda item: (item.path, item.line_number),
     )
     dependency_map = {
-        analysis.path.as_posix(): analysis.internal_dependencies
+        to_report_path(analysis.path): analysis.internal_dependencies
         for analysis in processed_files
         if analysis.internal_dependencies
     }
@@ -403,7 +410,17 @@ def build_totals(
 def current_timestamp() -> str:
     """Return an ISO timestamp in the local timezone."""
 
-    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def to_report_path(path: Path | PureWindowsPath | PurePosixPath | tuple[str, ...] | list[str]) -> str:
+    """Normalize a path-like value for stable cross-platform report output."""
+
+    if isinstance(path, (tuple, list)):
+        return PurePosixPath(*path).as_posix()
+    if isinstance(path, PureWindowsPath):
+        return PurePosixPath(*path.parts).as_posix()
+    return PurePosixPath(*path.parts).as_posix()
 
 
 def resolve_output_path(target_root: Path, output_value: str) -> Path:
@@ -476,7 +493,7 @@ def matches_ignore_rules(
     if not relative_parts:
         return False
 
-    relative_path = "/".join(relative_parts)
+    relative_path = to_report_path(relative_parts)
     ignored = False
     for rule in rules:
         if rule.directory_only and not is_dir:
@@ -499,7 +516,7 @@ def rule_matches_path(
 
     candidates = [relative_path]
     if not rule.anchored:
-        candidates.extend("/".join(relative_parts[index:]) for index in range(1, len(relative_parts)))
+        candidates.extend(to_report_path(relative_parts[index:]) for index in range(1, len(relative_parts)))
     return any(fnmatchcase(candidate, rule.pattern) for candidate in candidates)
 
 
@@ -722,7 +739,8 @@ def resolve_python_dependencies(
             resolved.extend(match_module_candidates(module_parts, known_source_files))
         for name in import_ref.names:
             resolved.extend(match_module_candidates(module_parts + [name], known_source_files))
-    return deduplicate_strings(path for path in resolved if path != current_file.as_posix())
+    current_path_key = to_report_path(current_file)
+    return deduplicate_strings(path for path in resolved if path != current_path_key)
 
 
 def current_python_package_parts(current_file: Path) -> list[str]:
@@ -756,8 +774,8 @@ def match_module_candidates(
     if not module_parts:
         return []
     candidates = [
-        "/".join(module_parts) + ".py",
-        "/".join(module_parts) + "/__init__.py",
+        to_report_path(module_parts) + ".py",
+        to_report_path(module_parts) + "/__init__.py",
     ]
     return [candidate for candidate in candidates if candidate in known_source_files]
 
@@ -776,7 +794,8 @@ def resolve_script_dependencies(
         matched = match_script_import(current_file, raw_import, known_source_files)
         if matched:
             resolved.append(matched)
-    return deduplicate_strings(path for path in resolved if path != current_file.as_posix())
+    current_path_key = to_report_path(current_file)
+    return deduplicate_strings(path for path in resolved if path != current_path_key)
 
 
 def match_script_import(
@@ -796,17 +815,28 @@ def match_script_import(
         )
 
     for candidate in candidates:
-        candidate_str = candidate.as_posix()
+        candidate_str = to_report_path(candidate)
         if candidate_str in known_source_files:
             return candidate_str
     return None
 
 
+def get_git_executable() -> str | None:
+    """Locate the git executable in a cross-platform way."""
+
+    return shutil.which("git") or shutil.which("git.exe")
+
+
 def discover_git_root(root: Path) -> Path | None:
     """Return the git root for the target, if one exists."""
 
+    git_executable = get_git_executable()
+    if git_executable is None:
+        return None
+
     result = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        [git_executable, "rev-parse", "--show-toplevel"],
+        cwd=str(root),
         capture_output=True,
         text=True,
         check=False,
@@ -819,16 +849,18 @@ def discover_git_root(root: Path) -> Path | None:
 def get_git_metadata(file_path: Path, git_root: Path | None) -> GitMetadata:
     """Read the latest git author and timestamp for a file."""
 
-    if git_root is None:
+    git_executable = get_git_executable()
+    if git_root is None or git_executable is None:
         return GitMetadata(author=None, last_modified=None)
 
     try:
-        relative_to_git = file_path.resolve().relative_to(git_root.resolve()).as_posix()
+        relative_to_git = to_report_path(file_path.resolve().relative_to(git_root.resolve()))
     except ValueError:
         return GitMetadata(author=None, last_modified=None)
 
     result = subprocess.run(
-        ["git", "-C", str(git_root), "log", "-1", "--format=%aI%x1f%an", "--", relative_to_git],
+        [git_executable, "log", "-1", "--format=%aI%x1f%an", "--", relative_to_git],
+        cwd=str(git_root),
         capture_output=True,
         text=True,
         check=False,
@@ -874,7 +906,7 @@ def build_watch_snapshot(context: ScanContext) -> dict[str, tuple[int, int]]:
             stat = file_path.stat()
         except OSError:
             continue
-        snapshot[file_path.relative_to(context.root).as_posix()] = (stat.st_mtime_ns, stat.st_size)
+        snapshot[to_report_path(file_path.relative_to(context.root))] = (stat.st_mtime_ns, stat.st_size)
     return snapshot
 
 
@@ -1034,7 +1066,7 @@ def find_technical_debt(source: str, relative_path: Path) -> list[DebtItem]:
             continue
         debt_items.append(
             DebtItem(
-                path=relative_path.as_posix(),
+                path=to_report_path(relative_path),
                 line_number=line_number,
                 tag=match.group(1),
                 text=raw_line.strip(),
@@ -1260,9 +1292,9 @@ class DashboardController:
         self._scrolledtext = scrolledtext
         self.root = tk.Tk()
         self.root.title("RepoInspector Dashboard")
-        self.root.geometry("1100x760")
-        self.root.minsize(900, 620)
-        self.root.configure(bg="#f3f6fb")
+        self.root.geometry("1180x800")
+        self.root.minsize(960, 680)
+        self.root.configure(bg="#EEF2F7")
 
         style = ttk.Style(self.root)
         try:
@@ -1270,78 +1302,89 @@ class DashboardController:
         except tk.TclError:
             pass
 
-        style.configure("Dashboard.TFrame", background="#f3f6fb")
-        style.configure("Card.TFrame", background="#ffffff", relief="flat")
+        style.configure(".", font=(UI_FONT_FAMILY, 11))
+        style.configure("Dashboard.TFrame", background="#EEF2F7")
+        style.configure("Shell.TFrame", background="#FFFFFF")
+        style.configure("Card.TFrame", background="#F8F9FA", borderwidth=1, relief="solid")
+        style.configure("Panel.TFrame", background="#FFFFFF", borderwidth=1, relief="solid")
         style.configure(
             "Header.TLabel",
-            background="#f3f6fb",
-            foreground="#18212f",
-            font=("Helvetica", 24, "bold"),
+            background="#FFFFFF",
+            foreground="#101828",
+            font=(UI_FONT_FAMILY, 26, "bold"),
         )
         style.configure(
             "Subheader.TLabel",
-            background="#f3f6fb",
-            foreground="#5e6a7d",
-            font=("Helvetica", 11),
+            background="#FFFFFF",
+            foreground="#667085",
+            font=(UI_FONT_FAMILY, 11),
         )
         style.configure(
             "CardTitle.TLabel",
-            background="#ffffff",
-            foreground="#5e6a7d",
-            font=("Helvetica", 10, "bold"),
+            background="#F8F9FA",
+            foreground="#667085",
+            font=(UI_FONT_FAMILY, 10, "bold"),
         )
         style.configure(
             "CardValue.TLabel",
-            background="#ffffff",
-            foreground="#18212f",
-            font=("Helvetica", 20, "bold"),
+            background="#F8F9FA",
+            foreground="#101828",
+            font=(UI_FONT_FAMILY, 21, "bold"),
         )
         style.configure(
             "PanelTitle.TLabel",
-            background="#ffffff",
-            foreground="#18212f",
-            font=("Helvetica", 12, "bold"),
+            background="#FFFFFF",
+            foreground="#101828",
+            font=(UI_FONT_FAMILY, 13, "bold"),
+        )
+        style.configure(
+            "Body.TLabel",
+            background="#FFFFFF",
+            foreground="#475467",
+            font=(UI_FONT_FAMILY, 11),
         )
 
-        container = ttk.Frame(self.root, padding=20, style="Dashboard.TFrame")
+        container = ttk.Frame(self.root, padding=24, style="Dashboard.TFrame")
         container.pack(fill="both", expand=True)
 
-        header_frame = ttk.Frame(container, style="Dashboard.TFrame")
+        shell = ttk.Frame(container, padding=24, style="Shell.TFrame")
+        shell.pack(fill="both", expand=True)
+
+        header_frame = ttk.Frame(shell, style="Shell.TFrame")
         header_frame.pack(fill="x")
         ttk.Label(header_frame, text="RepoInspector Dashboard", style="Header.TLabel").pack(anchor="w")
         self.subtitle_label = ttk.Label(header_frame, style="Subheader.TLabel")
-        self.subtitle_label.pack(anchor="w", pady=(4, 0))
+        self.subtitle_label.pack(anchor="w", pady=(6, 0))
 
-        stats_frame = ttk.Frame(container, style="Dashboard.TFrame")
-        stats_frame.pack(fill="x", pady=(18, 18))
+        stats_frame = ttk.Frame(shell, style="Shell.TFrame")
+        stats_frame.pack(fill="x", pady=(20, 18))
         self.stat_labels: dict[str, object] = {}
         for column, label in enumerate(("Total Files", "Total Lines", "Code Lines", "Comment Lines")):
-            card = ttk.Frame(stats_frame, padding=(16, 14), style="Card.TFrame")
-            card.grid(row=0, column=column, sticky="nsew", padx=(0, 12 if column < 3 else 0))
+            card = ttk.Frame(stats_frame, padding=(18, 18), style="Card.TFrame")
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 14 if column < 3 else 0))
             stats_frame.columnconfigure(column, weight=1)
             ttk.Label(card, text=label, style="CardTitle.TLabel").pack(anchor="w")
             value_label = ttk.Label(card, style="CardValue.TLabel")
-            value_label.pack(anchor="w", pady=(8, 0))
+            value_label.pack(anchor="w", pady=(10, 0))
             self.stat_labels[label] = value_label
 
-        ratio_card = ttk.Frame(container, padding=(16, 14), style="Card.TFrame")
+        ratio_card = ttk.Frame(shell, padding=(18, 18), style="Card.TFrame")
         ratio_card.pack(fill="x", pady=(0, 18))
         ttk.Label(ratio_card, text="Code vs. Comment Breakdown", style="PanelTitle.TLabel").pack(anchor="w")
-        self.ratio_label = tk.Label(
+        self.ratio_label = ttk.Label(
             ratio_card,
-            bg="#ffffff",
-            fg="#334155",
-            font=("Helvetica", 11),
+            style="Body.TLabel",
             justify="left",
             anchor="w",
+            wraplength=1040,
         )
-        self.ratio_label.pack(anchor="w", pady=(8, 0), fill="x")
+        self.ratio_label.pack(anchor="w", pady=(10, 0), fill="x")
 
-        panels = ttk.Panedwindow(container, orient="horizontal")
+        panels = ttk.Panedwindow(shell, orient="horizontal")
         panels.pack(fill="both", expand=True)
 
-        debt_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
-        tree_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
+        debt_panel = ttk.Frame(panels, padding=18, style="Panel.TFrame")
+        tree_panel = ttk.Frame(panels, padding=18, style="Panel.TFrame")
         panels.add(debt_panel, weight=3)
         panels.add(tree_panel, weight=2)
 
@@ -1349,29 +1392,31 @@ class DashboardController:
         self.debt_text = scrolledtext.ScrolledText(
             debt_panel,
             wrap="word",
-            font=("Menlo", 11),
-            background="#fbfcfe",
-            foreground="#18212f",
+            font=(UI_MONO_FAMILY, 11),
+            background="#FFFFFF",
+            foreground="#101828",
             relief="flat",
             borderwidth=0,
-            padx=10,
-            pady=10,
+            insertbackground="#101828",
+            padx=12,
+            pady=12,
         )
-        self.debt_text.pack(fill="both", expand=True, pady=(10, 0))
+        self.debt_text.pack(fill="both", expand=True, pady=(12, 0))
 
         ttk.Label(tree_panel, text="Folder Tree", style="PanelTitle.TLabel").pack(anchor="w")
         self.tree_text = scrolledtext.ScrolledText(
             tree_panel,
             wrap="none",
-            font=("Menlo", 11),
-            background="#fbfcfe",
-            foreground="#18212f",
+            font=(UI_MONO_FAMILY, 11),
+            background="#FFFFFF",
+            foreground="#101828",
             relief="flat",
             borderwidth=0,
-            padx=10,
-            pady=10,
+            insertbackground="#101828",
+            padx=12,
+            pady=12,
         )
-        self.tree_text.pack(fill="both", expand=True, pady=(10, 0))
+        self.tree_text.pack(fill="both", expand=True, pady=(12, 0))
 
         self.update_report(report)
         configure_dashboard_auto_close(self.root, LOGGER)
@@ -1520,8 +1565,8 @@ def render_markdown(report: ProjectReport) -> str:
         lines.append("No supported source files were successfully processed.")
         lines.append("")
     else:
-        for analysis in sorted(report.processed_files, key=lambda item: item.path.as_posix()):
-            lines.append(f"### `{analysis.path.as_posix()}`")
+        for analysis in sorted(report.processed_files, key=lambda item: to_report_path(item.path)):
+            lines.append(f"### `{to_report_path(analysis.path)}`")
             lines.append("")
             lines.append(f"- Language: {analysis.language}")
             lines.append(
@@ -1600,7 +1645,7 @@ def file_analysis_to_dict(analysis: FileAnalysis) -> dict[str, object]:
     """Convert a file analysis into JSON-safe primitives."""
 
     return {
-        "path": analysis.path.as_posix(),
+        "path": to_report_path(analysis.path),
         "language": analysis.language,
         "git": asdict(analysis.git),
         "loc": {

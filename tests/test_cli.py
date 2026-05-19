@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from repoinspector.cli import main
+from repoinspector.cli import main, to_report_path
 
 
 class RepoInspectorCliTests(unittest.TestCase):
@@ -104,6 +104,12 @@ class RepoInspectorCliTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertTrue((repo_root / "SUMMARY.md").exists())
             mock_watch.assert_called_once()
+
+    def test_report_path_normalization_uses_forward_slashes(self) -> None:
+        self.assertEqual(
+            to_report_path(("src", "nested", "module.py")),
+            "src/nested/module.py",
+        )
 
     def _build_sample_project(self, root: Path) -> Path:
         root = root / "sample_repo"
