@@ -13,6 +13,8 @@ RepoInspector is a local documentation CLI for Python and JavaScript repositorie
 - Aggregates `TODO:`, `FIXME:`, and `BUG:` markers into a project-wide technical debt tracker.
 - Reports LoC metrics per file as code, comment, blank, and total line counts.
 - Supports a `tkinter` dashboard view for repository stats, tech debt, and folder layout.
+- Supports `--watch` mode to refresh reports and the dashboard whenever tracked source files change.
+- Respects a root-level `.gitignore` file when deciding what to scan and render.
 - Exports either markdown or JSON from the same analysis engine.
 
 ## Usage
@@ -27,6 +29,25 @@ You can also install it as a CLI and run:
 
 ```bash
 repoinspector /path/to/project
+```
+
+For an editable install you can use from any terminal session:
+
+```bash
+python3 -m pip install -e /absolute/path/to/repo-inspector
+```
+
+On macOS with the Homebrew-managed Python shown in this repo, you may need:
+
+```bash
+python3 -m pip install --user --break-system-packages -e /absolute/path/to/repo-inspector
+export PATH="$HOME/Library/Python/3.14/bin:$PATH"
+```
+
+After that, you can run:
+
+```bash
+repoinspector ~/any-folder --gui
 ```
 
 Write markdown to a custom path:
@@ -51,4 +72,16 @@ Launch the GUI dashboard while still writing the report:
 
 ```bash
 python -m repoinspector /path/to/project --gui
+```
+
+Watch the project and refresh the report on saves:
+
+```bash
+python -m repoinspector /path/to/project --watch
+```
+
+Combine live watching with the GUI dashboard:
+
+```bash
+python -m repoinspector /path/to/project --gui --watch
 ```

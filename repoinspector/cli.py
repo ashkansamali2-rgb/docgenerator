@@ -10,9 +10,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tokenize
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 IGNORED_DIRECTORIES = {".git", "__pycache__", "node_modules"}
@@ -26,6 +27,7 @@ SUPPORTED_EXTENSIONS = {
     ".cjs": "CommonJS",
 }
 SCRIPT_EXTENSIONS = {".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"}
+WATCHED_FILENAMES = {".gitignore"}
 CONTROL_KEYWORDS = {
     "catch",
     "constructor",
@@ -169,6 +171,26 @@ class SourceExtraction:
     raw_imports: list[PythonImportReference | str]
 
 
+@dataclass(slots=True)
+class IgnoreRule:
+    """Represents a simplified .gitignore rule."""
+
+    pattern: str
+    negate: bool
+    anchored: bool
+    directory_only: bool
+    basename_only: bool
+
+
+@dataclass(slots=True)
+class ScanContext:
+    """Holds reusable scan state for a target root."""
+
+    root: Path
+    git_root: Path | None
+    ignore_rules: list[IgnoreRule]
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI."""
 
@@ -196,6 +218,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Open a tkinter dashboard for the generated report.",
     )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Keep watching the target directory and refresh the report on file changes.",
+    )
     args = parser.parse_args(argv)
 
     target_root = Path(args.target).expanduser().resolve()
@@ -208,13 +235,8 @@ def main(argv: list[str] | None = None) -> int:
 
     output_name = args.output or ("SUMMARY.json" if args.json else "SUMMARY.md")
     output_path = resolve_output_path(target_root, output_name)
-    report = build_project_report(target_root)
-    serialized = render_json(report) if args.json else render_markdown(report)
-
-    try:
-        output_path.write_text(serialized, encoding="utf-8")
-    except OSError as exc:
-        print(f"Unable to write report file: {exc}", file=sys.stderr)
+    report = build_and_write_report(target_root, output_path, args.json)
+    if report is None:
         return 1
 
     print(f"Wrote {'JSON report' if args.json else 'summary'} to {output_path}")
@@ -222,29 +244,53 @@ def main(argv: list[str] | None = None) -> int:
         f"Processed {report.totals['processed_files']} files; "
         f"skipped {report.totals['skipped_files']} files."
     )
+
+    dashboard = None
     if args.gui:
-        launched = launch_gui_dashboard(report)
-        if launched:
-            print("Opened RepoInspector GUI dashboard.")
-        else:
+        dashboard = create_gui_dashboard(report)
+        if dashboard is None:
             print(
                 "GUI dashboard unavailable in this environment; saved the report instead.",
                 file=sys.stderr,
             )
+
+    if args.watch:
+        return run_watch_mode(target_root, output_path, args.json, dashboard)
+
+    if dashboard is not None:
+        print("Opened RepoInspector GUI dashboard.")
+        dashboard.run()
     return 0
+
+
+def build_and_write_report(
+    target_root: Path,
+    output_path: Path,
+    use_json: bool,
+) -> ProjectReport | None:
+    """Build a report and write it to disk."""
+
+    report = build_project_report(target_root)
+    serialized = render_json(report) if use_json else render_markdown(report)
+    try:
+        output_path.write_text(serialized, encoding="utf-8")
+    except OSError as exc:
+        print(f"Unable to write report file: {exc}", file=sys.stderr)
+        return None
+    return report
 
 
 def build_project_report(root: Path) -> ProjectReport:
     """Build a full project report for a target root."""
 
-    source_files = sorted(iter_source_files(root), key=lambda path: path.as_posix())
+    context = build_scan_context(root)
+    source_files = sorted(iter_source_files(context), key=lambda path: path.as_posix())
     known_source_files = {
         path.relative_to(root).as_posix(): path
         for path in source_files
     }
-    git_root = discover_git_root(root)
     analyses = [
-        analyze_source_file(path, root, known_source_files, git_root)
+        analyze_source_file(path, context, known_source_files)
         for path in source_files
     ]
     processed_files = [analysis for analysis in analyses if analysis.error is None]
@@ -269,14 +315,69 @@ def build_project_report(root: Path) -> ProjectReport:
     totals = build_totals(processed_files, skipped_files, technical_debt)
     return ProjectReport(
         target_directory=str(root),
-        generated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-        folder_tree=build_folder_tree(root),
+        generated_at=current_timestamp(),
+        folder_tree=build_folder_tree(context),
         dependency_map=dependency_map,
         processed_files=processed_files,
         skipped_files=skipped_files,
         technical_debt=technical_debt,
         totals=totals,
     )
+
+
+def build_scan_context(root: Path) -> ScanContext:
+    """Build scan context including git and ignore configuration."""
+
+    return ScanContext(
+        root=root,
+        git_root=discover_git_root(root),
+        ignore_rules=load_gitignore_rules(root),
+    )
+
+
+def load_gitignore_rules(root: Path) -> list[IgnoreRule]:
+    """Load simplified .gitignore rules from the target root."""
+
+    gitignore_path = root / ".gitignore"
+    if not gitignore_path.exists():
+        return []
+
+    try:
+        content = gitignore_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        LOGGER.warning("Unable to read .gitignore at %s: %s", gitignore_path, exc)
+        return []
+
+    rules: list[IgnoreRule] = []
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        negate = stripped.startswith("!")
+        if negate:
+            stripped = stripped[1:]
+        stripped = stripped.strip()
+        if not stripped:
+            continue
+        directory_only = stripped.endswith("/")
+        if directory_only:
+            stripped = stripped[:-1]
+        anchored = stripped.startswith("/")
+        if anchored:
+            stripped = stripped[1:]
+        pattern = stripped.strip()
+        if not pattern:
+            continue
+        rules.append(
+            IgnoreRule(
+                pattern=pattern,
+                negate=negate,
+                anchored=anchored,
+                directory_only=directory_only,
+                basename_only="/" not in pattern,
+            )
+        )
+    return rules
 
 
 def build_totals(
@@ -299,6 +400,12 @@ def build_totals(
     }
 
 
+def current_timestamp() -> str:
+    """Return an ISO timestamp in the local timezone."""
+
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
 def resolve_output_path(target_root: Path, output_value: str) -> Path:
     """Resolve the requested output path."""
 
@@ -308,28 +415,104 @@ def resolve_output_path(target_root: Path, output_value: str) -> Path:
     return target_root / output_path
 
 
-def iter_source_files(root: Path):
+def iter_source_files(context: ScanContext):
     """Yield supported source files beneath the root directory."""
 
+    yield from iter_files(
+        context,
+        predicate=lambda path: path.suffix.lower() in SUPPORTED_EXTENSIONS,
+    )
+
+
+def iter_watchable_files(context: ScanContext):
+    """Yield files that should trigger a watch refresh."""
+
+    def should_watch(path: Path) -> bool:
+        return path.name in WATCHED_FILENAMES or path.suffix.lower() in SUPPORTED_EXTENSIONS
+
+    yield from iter_files(context, predicate=should_watch)
+
+
+def iter_files(context: ScanContext, predicate):
+    """Yield files beneath the root directory with ignore rules applied."""
+
+    root = context.root
     for current_root, dirs, files in os.walk(root):
-        dirs[:] = sorted(name for name in dirs if name not in IGNORED_DIRECTORIES)
+        current_dir = Path(current_root)
+        filtered_dirs = []
+        for directory_name in sorted(dirs):
+            directory_path = current_dir / directory_name
+            if should_exclude_path(context, directory_path, is_dir=True):
+                continue
+            filtered_dirs.append(directory_name)
+        dirs[:] = filtered_dirs
+
         for filename in sorted(files):
-            candidate = Path(current_root, filename)
-            if candidate.suffix.lower() in SUPPORTED_EXTENSIONS:
-                yield candidate
+            file_path = current_dir / filename
+            if should_exclude_path(context, file_path, is_dir=False):
+                continue
+            if predicate(file_path):
+                yield file_path
+
+
+def should_exclude_path(context: ScanContext, path: Path, is_dir: bool) -> bool:
+    """Return whether a path should be excluded from scanning."""
+
+    relative_parts = path.relative_to(context.root).parts
+    if any(part in IGNORED_DIRECTORIES for part in relative_parts):
+        return True
+    if path.name == ".gitignore":
+        return False
+    return matches_ignore_rules(relative_parts, is_dir, context.ignore_rules)
+
+
+def matches_ignore_rules(
+    relative_parts: tuple[str, ...],
+    is_dir: bool,
+    rules: list[IgnoreRule],
+) -> bool:
+    """Evaluate simplified .gitignore rules against a relative path."""
+
+    if not relative_parts:
+        return False
+
+    relative_path = "/".join(relative_parts)
+    ignored = False
+    for rule in rules:
+        if rule.directory_only and not is_dir:
+            continue
+        if not rule_matches_path(rule, relative_parts, relative_path):
+            continue
+        ignored = not rule.negate
+    return ignored
+
+
+def rule_matches_path(
+    rule: IgnoreRule,
+    relative_parts: tuple[str, ...],
+    relative_path: str,
+) -> bool:
+    """Check whether a simplified .gitignore rule matches a path."""
+
+    if rule.basename_only:
+        return any(fnmatchcase(part, rule.pattern) for part in relative_parts)
+
+    candidates = [relative_path]
+    if not rule.anchored:
+        candidates.extend("/".join(relative_parts[index:]) for index in range(1, len(relative_parts)))
+    return any(fnmatchcase(candidate, rule.pattern) for candidate in candidates)
 
 
 def analyze_source_file(
     path: Path,
-    root: Path,
+    context: ScanContext,
     known_source_files: dict[str, Path],
-    git_root: Path | None,
 ) -> FileAnalysis:
     """Analyze a single file and return extracted definitions or an error."""
 
-    relative_path = path.relative_to(root)
+    relative_path = path.relative_to(context.root)
     language = SUPPORTED_EXTENSIONS[path.suffix.lower()]
-    git = get_git_metadata(path, git_root)
+    git = get_git_metadata(path, context.git_root)
 
     try:
         source = read_source_text(path)
@@ -349,7 +532,11 @@ def analyze_source_file(
     technical_debt = find_technical_debt(source, relative_path)
 
     try:
-        extraction = analyze_python_source(source) if path.suffix.lower() == ".py" else analyze_script_source(source)
+        extraction = (
+            analyze_python_source(source)
+            if path.suffix.lower() == ".py"
+            else analyze_script_source(source)
+        )
     except SyntaxError as exc:
         message = exc.msg if exc.msg else str(exc)
         return FileAnalysis(
@@ -399,9 +586,7 @@ class PythonAnalyzerVisitor(ast.NodeVisitor):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         parent = ".".join(name for name, _kind in self.scope_stack) or None
-        summary = summary_from_text(ast.get_docstring(node))
-        if summary is None:
-            summary = infer_summary(node.name, "class")
+        summary = summary_from_text(ast.get_docstring(node)) or infer_summary(node.name, "class")
         self.definitions.append(
             Definition(
                 name=node.name,
@@ -444,9 +629,7 @@ class PythonAnalyzerVisitor(ast.NodeVisitor):
         parent_scope = self.scope_stack[-1][1] if self.scope_stack else None
         kind = "method" if parent_scope == "class" else "function"
         parent = ".".join(name for name, _kind in self.scope_stack) or None
-        summary = summary_from_text(ast.get_docstring(node))
-        if summary is None:
-            summary = infer_summary(node.name, kind)
+        summary = summary_from_text(ast.get_docstring(node)) or infer_summary(node.name, kind)
         self.definitions.append(
             Definition(
                 name=node.name,
@@ -545,10 +728,7 @@ def resolve_python_dependencies(
 def current_python_package_parts(current_file: Path) -> list[str]:
     """Determine the current package path for relative imports."""
 
-    parts = list(current_file.parts[:-1])
-    if current_file.name == "__init__.py":
-        return parts
-    return parts
+    return list(current_file.parts[:-1])
 
 
 def build_python_module_parts(
@@ -606,9 +786,7 @@ def match_script_import(
 ) -> str | None:
     """Resolve a relative JS/TS import to a known file."""
 
-    import_path = Path(raw_import)
-    base_parts = current_file.parent.joinpath(import_path).parts
-    normalized_base = Path(*base_parts)
+    normalized_base = current_file.parent.joinpath(Path(raw_import))
     candidates = [normalized_base]
     if normalized_base.suffix.lower() not in SCRIPT_EXTENSIONS:
         candidates.extend(normalized_base.with_suffix(extension) for extension in sorted(SCRIPT_EXTENSIONS))
@@ -665,16 +843,16 @@ def get_git_metadata(file_path: Path, git_root: Path | None) -> GitMetadata:
     )
 
 
-def build_folder_tree(root: Path) -> str:
+def build_folder_tree(context: ScanContext) -> str:
     """Render an ASCII tree for the target directory."""
 
-    lines = [f"{root.name}/"]
+    lines = [f"{context.root.name}/"]
 
     def walk(directory: Path, prefix: str) -> None:
         entries = [
             entry
             for entry in sorted(directory.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
-            if entry.name not in IGNORED_DIRECTORIES
+            if not should_exclude_path(context, entry, is_dir=entry.is_dir())
         ]
         for index, entry in enumerate(entries):
             connector = "└── " if index == len(entries) - 1 else "├── "
@@ -683,8 +861,111 @@ def build_folder_tree(root: Path) -> str:
                 extension = "    " if index == len(entries) - 1 else "│   "
                 walk(entry, prefix + extension)
 
-    walk(root, "")
+    walk(context.root, "")
     return "\n".join(lines)
+
+
+def build_watch_snapshot(context: ScanContext) -> dict[str, tuple[int, int]]:
+    """Capture a snapshot of watched files for change detection."""
+
+    snapshot: dict[str, tuple[int, int]] = {}
+    for file_path in iter_watchable_files(context):
+        try:
+            stat = file_path.stat()
+        except OSError:
+            continue
+        snapshot[file_path.relative_to(context.root).as_posix()] = (stat.st_mtime_ns, stat.st_size)
+    return snapshot
+
+
+def run_watch_mode(
+    target_root: Path,
+    output_path: Path,
+    use_json: bool,
+    dashboard,
+) -> int:
+    """Run the watch loop in either terminal or GUI mode."""
+
+    context = build_scan_context(target_root)
+    snapshot = build_watch_snapshot(context)
+    interval_seconds = get_watch_poll_seconds()
+    max_cycles = get_optional_env_int("REPOINSPECTOR_WATCH_CYCLES")
+
+    if dashboard is not None:
+        print("Opened RepoInspector GUI dashboard.")
+        dashboard.start_watch(
+            callback=lambda: refresh_if_changed(target_root, output_path, use_json, dashboard, snapshot),
+            interval_ms=max(int(interval_seconds * 1000), 100),
+            max_cycles=max_cycles,
+        )
+        dashboard.run()
+        return 0
+
+    print(f"Watching {target_root} for changes. Press Ctrl+C to stop.")
+    cycles = 0
+    try:
+        while True:
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            time.sleep(interval_seconds)
+            refresh_if_changed(target_root, output_path, use_json, None, snapshot)
+            cycles += 1
+    except KeyboardInterrupt:
+        print("\nStopped watching.")
+    return 0
+
+
+def refresh_if_changed(
+    target_root: Path,
+    output_path: Path,
+    use_json: bool,
+    dashboard,
+    snapshot: dict[str, tuple[int, int]],
+) -> None:
+    """Refresh the report if the watched snapshot changed."""
+
+    context = build_scan_context(target_root)
+    next_snapshot = build_watch_snapshot(context)
+    if next_snapshot == snapshot:
+        return
+
+    snapshot.clear()
+    snapshot.update(next_snapshot)
+    report = build_and_write_report(target_root, output_path, use_json)
+    if report is None:
+        return
+    if dashboard is not None:
+        dashboard.update_report(report)
+    print(f"Refreshed report at {output_path} ({report.totals['processed_files']} files processed).")
+
+
+def get_watch_poll_seconds() -> float:
+    """Return the watch polling interval in seconds."""
+
+    raw_value = os.environ.get("REPOINSPECTOR_WATCH_POLL_SECONDS")
+    if raw_value is None:
+        return 1.0
+    try:
+        return max(float(raw_value), 0.1)
+    except ValueError:
+        LOGGER.warning(
+            "Ignoring invalid REPOINSPECTOR_WATCH_POLL_SECONDS value: %s",
+            raw_value,
+        )
+        return 1.0
+
+
+def get_optional_env_int(name: str) -> int | None:
+    """Parse an optional positive integer environment variable."""
+
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return None
+    try:
+        return max(int(raw_value), 0)
+    except ValueError:
+        LOGGER.warning("Ignoring invalid %s value: %s", name, raw_value)
+        return None
 
 
 def calculate_loc(source: str, suffix: str) -> LocMetrics:
@@ -967,134 +1248,206 @@ def identifier_to_phrase(name: str) -> str:
     return " ".join(words)
 
 
-def launch_gui_dashboard(report: ProjectReport) -> bool:
-    """Open a tkinter dashboard for the project report."""
+class DashboardController:
+    """Tkinter dashboard wrapper with live-update support."""
 
-    try:
+    def __init__(self, report: ProjectReport) -> None:
         import tkinter as tk
         from tkinter import scrolledtext, ttk
+
+        self._tk = tk
+        self._ttk = ttk
+        self._scrolledtext = scrolledtext
+        self.root = tk.Tk()
+        self.root.title("RepoInspector Dashboard")
+        self.root.geometry("1100x760")
+        self.root.minsize(900, 620)
+        self.root.configure(bg="#f3f6fb")
+
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        style.configure("Dashboard.TFrame", background="#f3f6fb")
+        style.configure("Card.TFrame", background="#ffffff", relief="flat")
+        style.configure(
+            "Header.TLabel",
+            background="#f3f6fb",
+            foreground="#18212f",
+            font=("Helvetica", 24, "bold"),
+        )
+        style.configure(
+            "Subheader.TLabel",
+            background="#f3f6fb",
+            foreground="#5e6a7d",
+            font=("Helvetica", 11),
+        )
+        style.configure(
+            "CardTitle.TLabel",
+            background="#ffffff",
+            foreground="#5e6a7d",
+            font=("Helvetica", 10, "bold"),
+        )
+        style.configure(
+            "CardValue.TLabel",
+            background="#ffffff",
+            foreground="#18212f",
+            font=("Helvetica", 20, "bold"),
+        )
+        style.configure(
+            "PanelTitle.TLabel",
+            background="#ffffff",
+            foreground="#18212f",
+            font=("Helvetica", 12, "bold"),
+        )
+
+        container = ttk.Frame(self.root, padding=20, style="Dashboard.TFrame")
+        container.pack(fill="both", expand=True)
+
+        header_frame = ttk.Frame(container, style="Dashboard.TFrame")
+        header_frame.pack(fill="x")
+        ttk.Label(header_frame, text="RepoInspector Dashboard", style="Header.TLabel").pack(anchor="w")
+        self.subtitle_label = ttk.Label(header_frame, style="Subheader.TLabel")
+        self.subtitle_label.pack(anchor="w", pady=(4, 0))
+
+        stats_frame = ttk.Frame(container, style="Dashboard.TFrame")
+        stats_frame.pack(fill="x", pady=(18, 18))
+        self.stat_labels: dict[str, object] = {}
+        for column, label in enumerate(("Total Files", "Total Lines", "Code Lines", "Comment Lines")):
+            card = ttk.Frame(stats_frame, padding=(16, 14), style="Card.TFrame")
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 12 if column < 3 else 0))
+            stats_frame.columnconfigure(column, weight=1)
+            ttk.Label(card, text=label, style="CardTitle.TLabel").pack(anchor="w")
+            value_label = ttk.Label(card, style="CardValue.TLabel")
+            value_label.pack(anchor="w", pady=(8, 0))
+            self.stat_labels[label] = value_label
+
+        ratio_card = ttk.Frame(container, padding=(16, 14), style="Card.TFrame")
+        ratio_card.pack(fill="x", pady=(0, 18))
+        ttk.Label(ratio_card, text="Code vs. Comment Breakdown", style="PanelTitle.TLabel").pack(anchor="w")
+        self.ratio_label = tk.Label(
+            ratio_card,
+            bg="#ffffff",
+            fg="#334155",
+            font=("Helvetica", 11),
+            justify="left",
+            anchor="w",
+        )
+        self.ratio_label.pack(anchor="w", pady=(8, 0), fill="x")
+
+        panels = ttk.Panedwindow(container, orient="horizontal")
+        panels.pack(fill="both", expand=True)
+
+        debt_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
+        tree_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
+        panels.add(debt_panel, weight=3)
+        panels.add(tree_panel, weight=2)
+
+        ttk.Label(debt_panel, text="Technical Debt Tracker", style="PanelTitle.TLabel").pack(anchor="w")
+        self.debt_text = scrolledtext.ScrolledText(
+            debt_panel,
+            wrap="word",
+            font=("Menlo", 11),
+            background="#fbfcfe",
+            foreground="#18212f",
+            relief="flat",
+            borderwidth=0,
+            padx=10,
+            pady=10,
+        )
+        self.debt_text.pack(fill="both", expand=True, pady=(10, 0))
+
+        ttk.Label(tree_panel, text="Folder Tree", style="PanelTitle.TLabel").pack(anchor="w")
+        self.tree_text = scrolledtext.ScrolledText(
+            tree_panel,
+            wrap="none",
+            font=("Menlo", 11),
+            background="#fbfcfe",
+            foreground="#18212f",
+            relief="flat",
+            borderwidth=0,
+            padx=10,
+            pady=10,
+        )
+        self.tree_text.pack(fill="both", expand=True, pady=(10, 0))
+
+        self.update_report(report)
+        configure_dashboard_auto_close(self.root, LOGGER)
+
+    def update_report(self, report: ProjectReport) -> None:
+        """Refresh the GUI with a new report."""
+
+        self.subtitle_label.configure(text=f"Report generated for {report.target_directory}")
+        self.stat_labels["Total Files"].configure(text=str(report.totals["total_files"]))
+        self.stat_labels["Total Lines"].configure(text=str(report.totals["loc_total"]))
+        self.stat_labels["Code Lines"].configure(text=str(report.totals["loc_code"]))
+        self.stat_labels["Comment Lines"].configure(text=str(report.totals["loc_comments"]))
+        self.ratio_label.configure(text=build_code_comment_breakdown(report))
+        replace_text_widget(self.debt_text, build_technical_debt_text(report))
+        replace_text_widget(self.tree_text, report.folder_tree)
+
+    def start_watch(self, callback, interval_ms: int, max_cycles: int | None = None) -> None:
+        """Start polling from the GUI event loop."""
+
+        state = {"cycles": 0}
+
+        def tick() -> None:
+            if not self.root.winfo_exists():
+                return
+            callback()
+            state["cycles"] += 1
+            if max_cycles is not None and state["cycles"] >= max_cycles:
+                self.root.after(0, self.root.destroy)
+                return
+            self.root.after(interval_ms, tick)
+
+        self.root.after(interval_ms, tick)
+
+    def run(self) -> None:
+        """Run the GUI event loop."""
+
+        self.root.mainloop()
+
+
+def create_gui_dashboard(report: ProjectReport) -> DashboardController | None:
+    """Create a tkinter dashboard when the environment supports it."""
+
+    try:
+        return DashboardController(report)
     except ImportError as exc:
         LOGGER.warning("Tkinter is not available for GUI mode: %s", exc)
-        return False
+        return None
+    except Exception as exc:  # noqa: BLE001
+        if exc.__class__.__name__ == "TclError":
+            LOGGER.warning("Tkinter GUI could not start in this environment: %s", exc)
+            return None
+        raise
 
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        LOGGER.warning("Tkinter GUI could not start in this environment: %s", exc)
-        return False
 
-    root.title("RepoInspector Dashboard")
-    root.geometry("1100x760")
-    root.minsize(900, 620)
-    root.configure(bg="#f3f6fb")
-
-    style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except tk.TclError:
-        pass
-
-    style.configure("Dashboard.TFrame", background="#f3f6fb")
-    style.configure("Card.TFrame", background="#ffffff", relief="flat")
-    style.configure("Header.TLabel", background="#f3f6fb", foreground="#18212f", font=("Helvetica", 24, "bold"))
-    style.configure("Subheader.TLabel", background="#f3f6fb", foreground="#5e6a7d", font=("Helvetica", 11))
-    style.configure("CardTitle.TLabel", background="#ffffff", foreground="#5e6a7d", font=("Helvetica", 10, "bold"))
-    style.configure("CardValue.TLabel", background="#ffffff", foreground="#18212f", font=("Helvetica", 20, "bold"))
-    style.configure("PanelTitle.TLabel", background="#ffffff", foreground="#18212f", font=("Helvetica", 12, "bold"))
-
-    container = ttk.Frame(root, padding=20, style="Dashboard.TFrame")
-    container.pack(fill="both", expand=True)
-
-    header_frame = ttk.Frame(container, style="Dashboard.TFrame")
-    header_frame.pack(fill="x")
-    ttk.Label(header_frame, text="RepoInspector Dashboard", style="Header.TLabel").pack(anchor="w")
-    ttk.Label(
-        header_frame,
-        text=f"Report generated for {report.target_directory}",
-        style="Subheader.TLabel",
-    ).pack(anchor="w", pady=(4, 0))
-
-    stats_frame = ttk.Frame(container, style="Dashboard.TFrame")
-    stats_frame.pack(fill="x", pady=(18, 18))
-
-    stat_cards = [
-        ("Total Files", str(report.totals["total_files"])),
-        ("Total Lines", str(report.totals["loc_total"])),
-        ("Code Lines", str(report.totals["loc_code"])),
-        ("Comment Lines", str(report.totals["loc_comments"])),
-    ]
-    for column, (label, value) in enumerate(stat_cards):
-        card = ttk.Frame(stats_frame, padding=(16, 14), style="Card.TFrame")
-        card.grid(row=0, column=column, sticky="nsew", padx=(0, 12 if column < len(stat_cards) - 1 else 0))
-        stats_frame.columnconfigure(column, weight=1)
-        ttk.Label(card, text=label, style="CardTitle.TLabel").pack(anchor="w")
-        ttk.Label(card, text=value, style="CardValue.TLabel").pack(anchor="w", pady=(8, 0))
-
-    ratio_card = ttk.Frame(container, padding=(16, 14), style="Card.TFrame")
-    ratio_card.pack(fill="x", pady=(0, 18))
-    ttk.Label(ratio_card, text="Code vs. Comment Breakdown", style="PanelTitle.TLabel").pack(anchor="w")
-    tk.Label(
-        ratio_card,
-        text=build_code_comment_breakdown(report),
-        bg="#ffffff",
-        fg="#334155",
-        font=("Helvetica", 11),
-        justify="left",
-        anchor="w",
-    ).pack(anchor="w", pady=(8, 0), fill="x")
-
-    panels = ttk.Panedwindow(container, orient="horizontal")
-    panels.pack(fill="both", expand=True)
-
-    debt_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
-    tree_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
-    panels.add(debt_panel, weight=3)
-    panels.add(tree_panel, weight=2)
-
-    ttk.Label(debt_panel, text="Technical Debt Tracker", style="PanelTitle.TLabel").pack(anchor="w")
-    debt_text = scrolledtext.ScrolledText(
-        debt_panel,
-        wrap="word",
-        font=("Menlo", 11),
-        background="#fbfcfe",
-        foreground="#18212f",
-        relief="flat",
-        borderwidth=0,
-        padx=10,
-        pady=10,
-    )
-    debt_text.pack(fill="both", expand=True, pady=(10, 0))
-    debt_text.insert("1.0", build_technical_debt_text(report))
-    debt_text.configure(state="disabled")
-
-    ttk.Label(tree_panel, text="Folder Tree", style="PanelTitle.TLabel").pack(anchor="w")
-    tree_text = scrolledtext.ScrolledText(
-        tree_panel,
-        wrap="none",
-        font=("Menlo", 11),
-        background="#fbfcfe",
-        foreground="#18212f",
-        relief="flat",
-        borderwidth=0,
-        padx=10,
-        pady=10,
-    )
-    tree_text.pack(fill="both", expand=True, pady=(10, 0))
-    tree_text.insert("1.0", report.folder_tree)
-    tree_text.configure(state="disabled")
+def configure_dashboard_auto_close(root, logger: logging.Logger) -> None:
+    """Apply the optional auto-close testing hook."""
 
     auto_close_ms = os.environ.get("REPOINSPECTOR_GUI_AUTOCLOSE_MS")
-    if auto_close_ms:
-        try:
-            root.after(max(int(auto_close_ms), 1), root.destroy)
-        except ValueError:
-            LOGGER.warning(
-                "Ignoring invalid REPOINSPECTOR_GUI_AUTOCLOSE_MS value: %s",
-                auto_close_ms,
-            )
+    if auto_close_ms is None:
+        return
+    try:
+        root.after(max(int(auto_close_ms), 1), root.destroy)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid REPOINSPECTOR_GUI_AUTOCLOSE_MS value: %s",
+            auto_close_ms,
+        )
 
-    root.mainloop()
-    return True
+
+def replace_text_widget(widget, text: str) -> None:
+    """Replace the full contents of a text widget."""
+
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+    widget.insert("1.0", text)
+    widget.configure(state="disabled")
 
 
 def build_code_comment_breakdown(report: ProjectReport) -> str:
@@ -1158,9 +1511,7 @@ def render_markdown(report: ProjectReport) -> str:
     lines.extend(["", "## Technical Debt Tracker", ""])
     if report.technical_debt:
         for item in report.technical_debt:
-            lines.append(
-                f"- `{item.path}:{item.line_number}` [{item.tag}] {item.text}"
-            )
+            lines.append(f"- `{item.path}:{item.line_number}` [{item.tag}] {item.text}")
     else:
         lines.append("No TODO, FIXME, or BUG markers found.")
 

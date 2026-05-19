@@ -8,7 +8,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from repoinspector.cli import main
 
@@ -30,6 +30,8 @@ class RepoInspectorCliTests(unittest.TestCase):
             self.assertIn("## Folder Layout", summary)
             self.assertIn("sample_repo/", summary)
             self.assertIn("src/", summary)
+            self.assertNotIn("scratch/", summary)
+            self.assertNotIn("ignored_local.py", summary)
             self.assertIn("## Internal Dependency Map", summary)
             self.assertIn("`src/main.py` -> `src/helpers.py`", summary)
             self.assertIn("`web/index.ts` -> `web/util.ts`", summary)
@@ -59,6 +61,7 @@ class RepoInspectorCliTests(unittest.TestCase):
             self.assertEqual(payload["dependency_map"]["src/main.py"], ["src/helpers.py"])
             self.assertEqual(payload["dependency_map"]["web/index.ts"], ["web/util.ts"])
             processed = {item["path"]: item for item in payload["processed_files"]}
+            self.assertNotIn("ignored_local.py", processed)
             self.assertEqual(processed["src/main.py"]["loc"]["comments"], 1)
             self.assertEqual(processed["src/main.py"]["loc"]["blank"], 3)
             self.assertEqual(processed["src/main.py"]["git"]["author"], None)
@@ -80,13 +83,27 @@ class RepoInspectorCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             repo_root = self._build_sample_project(root)
+            fake_dashboard = Mock()
 
-            with patch("repoinspector.cli.launch_gui_dashboard", return_value=True) as mock_gui:
+            with patch("repoinspector.cli.create_gui_dashboard", return_value=fake_dashboard) as mock_gui:
                 exit_code = main([str(repo_root), "--gui"])
 
             self.assertEqual(exit_code, 0)
             self.assertTrue((repo_root / "SUMMARY.md").exists())
             mock_gui.assert_called_once()
+            fake_dashboard.run.assert_called_once()
+
+    def test_watch_flag_uses_watch_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            repo_root = self._build_sample_project(root)
+
+            with patch("repoinspector.cli.run_watch_mode", return_value=0) as mock_watch:
+                exit_code = main([str(repo_root), "--watch"])
+
+            self.assertEqual(exit_code, 0)
+            self.assertTrue((repo_root / "SUMMARY.md").exists())
+            mock_watch.assert_called_once()
 
     def _build_sample_project(self, root: Path) -> Path:
         root = root / "sample_repo"
@@ -94,6 +111,18 @@ class RepoInspectorCliTests(unittest.TestCase):
         (root / "src").mkdir()
         (root / "web").mkdir()
         (root / "node_modules").mkdir()
+        (root / "scratch").mkdir()
+
+        (root / ".gitignore").write_text(
+            textwrap.dedent(
+                """
+                scratch/
+                ignored_local.py
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
+        )
 
         (root / "src" / "__init__.py").write_text("", encoding="utf-8")
 
@@ -160,6 +189,14 @@ class RepoInspectorCliTests(unittest.TestCase):
         )
         (root / "node_modules" / "ignored.js").write_text(
             "export function ignored() {}\n",
+            encoding="utf-8",
+        )
+        (root / "ignored_local.py").write_text(
+            "def ignored_local():\n    return True\n",
+            encoding="utf-8",
+        )
+        (root / "scratch" / "ignored.ts").write_text(
+            "export function ignoredScratch() { return true; }\n",
             encoding="utf-8",
         )
         return root

@@ -4,16 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repoinspector"
-version = "0.2.0"
+version = "0.3.0"
 description = "Generate a local SUMMARY.md for Python and JavaScript repositories."
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = []
 authors = [
   { name = "OpenAI Codex" }
 ]
 
 [project.scripts]
 repoinspector = "repoinspector.cli:main"
+
+[tool.setuptools]
+include-package-data = false
 
 [tool.setuptools.packages.find]
 include = ["repoinspector*"]
