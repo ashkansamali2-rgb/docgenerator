@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import logging
 import os
 import re
 import subprocess
@@ -63,6 +64,7 @@ SCRIPT_IMPORT_PATTERNS = [
     re.compile(r"""require\(\s*["']([^"']+)["']\s*\)"""),
     re.compile(r"""import\(\s*["']([^"']+)["']\s*\)"""),
 ]
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -189,6 +191,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Write a JSON report instead of markdown.",
     )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Open a tkinter dashboard for the generated report.",
+    )
     args = parser.parse_args(argv)
 
     target_root = Path(args.target).expanduser().resolve()
@@ -215,6 +222,15 @@ def main(argv: list[str] | None = None) -> int:
         f"Processed {report.totals['processed_files']} files; "
         f"skipped {report.totals['skipped_files']} files."
     )
+    if args.gui:
+        launched = launch_gui_dashboard(report)
+        if launched:
+            print("Opened RepoInspector GUI dashboard.")
+        else:
+            print(
+                "GUI dashboard unavailable in this environment; saved the report instead.",
+                file=sys.stderr,
+            )
     return 0
 
 
@@ -271,6 +287,7 @@ def build_totals(
     """Aggregate project-wide totals."""
 
     return {
+        "total_files": len(processed_files) + len(skipped_files),
         "processed_files": len(processed_files),
         "skipped_files": len(skipped_files),
         "definitions": sum(len(file.definitions) for file in processed_files),
@@ -278,6 +295,7 @@ def build_totals(
         "loc_code": sum(file.loc.code for file in processed_files),
         "loc_comments": sum(file.loc.comments for file in processed_files),
         "loc_blank": sum(file.loc.blank for file in processed_files),
+        "loc_total": sum(file.loc.total for file in processed_files),
     }
 
 
@@ -947,6 +965,164 @@ def identifier_to_phrase(name: str) -> str:
     if not words:
         return name
     return " ".join(words)
+
+
+def launch_gui_dashboard(report: ProjectReport) -> bool:
+    """Open a tkinter dashboard for the project report."""
+
+    try:
+        import tkinter as tk
+        from tkinter import scrolledtext, ttk
+    except ImportError as exc:
+        LOGGER.warning("Tkinter is not available for GUI mode: %s", exc)
+        return False
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        LOGGER.warning("Tkinter GUI could not start in this environment: %s", exc)
+        return False
+
+    root.title("RepoInspector Dashboard")
+    root.geometry("1100x760")
+    root.minsize(900, 620)
+    root.configure(bg="#f3f6fb")
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+
+    style.configure("Dashboard.TFrame", background="#f3f6fb")
+    style.configure("Card.TFrame", background="#ffffff", relief="flat")
+    style.configure("Header.TLabel", background="#f3f6fb", foreground="#18212f", font=("Helvetica", 24, "bold"))
+    style.configure("Subheader.TLabel", background="#f3f6fb", foreground="#5e6a7d", font=("Helvetica", 11))
+    style.configure("CardTitle.TLabel", background="#ffffff", foreground="#5e6a7d", font=("Helvetica", 10, "bold"))
+    style.configure("CardValue.TLabel", background="#ffffff", foreground="#18212f", font=("Helvetica", 20, "bold"))
+    style.configure("PanelTitle.TLabel", background="#ffffff", foreground="#18212f", font=("Helvetica", 12, "bold"))
+
+    container = ttk.Frame(root, padding=20, style="Dashboard.TFrame")
+    container.pack(fill="both", expand=True)
+
+    header_frame = ttk.Frame(container, style="Dashboard.TFrame")
+    header_frame.pack(fill="x")
+    ttk.Label(header_frame, text="RepoInspector Dashboard", style="Header.TLabel").pack(anchor="w")
+    ttk.Label(
+        header_frame,
+        text=f"Report generated for {report.target_directory}",
+        style="Subheader.TLabel",
+    ).pack(anchor="w", pady=(4, 0))
+
+    stats_frame = ttk.Frame(container, style="Dashboard.TFrame")
+    stats_frame.pack(fill="x", pady=(18, 18))
+
+    stat_cards = [
+        ("Total Files", str(report.totals["total_files"])),
+        ("Total Lines", str(report.totals["loc_total"])),
+        ("Code Lines", str(report.totals["loc_code"])),
+        ("Comment Lines", str(report.totals["loc_comments"])),
+    ]
+    for column, (label, value) in enumerate(stat_cards):
+        card = ttk.Frame(stats_frame, padding=(16, 14), style="Card.TFrame")
+        card.grid(row=0, column=column, sticky="nsew", padx=(0, 12 if column < len(stat_cards) - 1 else 0))
+        stats_frame.columnconfigure(column, weight=1)
+        ttk.Label(card, text=label, style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(card, text=value, style="CardValue.TLabel").pack(anchor="w", pady=(8, 0))
+
+    ratio_card = ttk.Frame(container, padding=(16, 14), style="Card.TFrame")
+    ratio_card.pack(fill="x", pady=(0, 18))
+    ttk.Label(ratio_card, text="Code vs. Comment Breakdown", style="PanelTitle.TLabel").pack(anchor="w")
+    tk.Label(
+        ratio_card,
+        text=build_code_comment_breakdown(report),
+        bg="#ffffff",
+        fg="#334155",
+        font=("Helvetica", 11),
+        justify="left",
+        anchor="w",
+    ).pack(anchor="w", pady=(8, 0), fill="x")
+
+    panels = ttk.Panedwindow(container, orient="horizontal")
+    panels.pack(fill="both", expand=True)
+
+    debt_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
+    tree_panel = ttk.Frame(panels, padding=16, style="Card.TFrame")
+    panels.add(debt_panel, weight=3)
+    panels.add(tree_panel, weight=2)
+
+    ttk.Label(debt_panel, text="Technical Debt Tracker", style="PanelTitle.TLabel").pack(anchor="w")
+    debt_text = scrolledtext.ScrolledText(
+        debt_panel,
+        wrap="word",
+        font=("Menlo", 11),
+        background="#fbfcfe",
+        foreground="#18212f",
+        relief="flat",
+        borderwidth=0,
+        padx=10,
+        pady=10,
+    )
+    debt_text.pack(fill="both", expand=True, pady=(10, 0))
+    debt_text.insert("1.0", build_technical_debt_text(report))
+    debt_text.configure(state="disabled")
+
+    ttk.Label(tree_panel, text="Folder Tree", style="PanelTitle.TLabel").pack(anchor="w")
+    tree_text = scrolledtext.ScrolledText(
+        tree_panel,
+        wrap="none",
+        font=("Menlo", 11),
+        background="#fbfcfe",
+        foreground="#18212f",
+        relief="flat",
+        borderwidth=0,
+        padx=10,
+        pady=10,
+    )
+    tree_text.pack(fill="both", expand=True, pady=(10, 0))
+    tree_text.insert("1.0", report.folder_tree)
+    tree_text.configure(state="disabled")
+
+    auto_close_ms = os.environ.get("REPOINSPECTOR_GUI_AUTOCLOSE_MS")
+    if auto_close_ms:
+        try:
+            root.after(max(int(auto_close_ms), 1), root.destroy)
+        except ValueError:
+            LOGGER.warning(
+                "Ignoring invalid REPOINSPECTOR_GUI_AUTOCLOSE_MS value: %s",
+                auto_close_ms,
+            )
+
+    root.mainloop()
+    return True
+
+
+def build_code_comment_breakdown(report: ProjectReport) -> str:
+    """Build a short summary of code and comment proportions."""
+
+    code_lines = report.totals["loc_code"]
+    comment_lines = report.totals["loc_comments"]
+    total_non_blank = code_lines + comment_lines
+    if total_non_blank == 0:
+        return "No non-blank lines were detected in the scanned source files."
+    code_pct = (code_lines / total_non_blank) * 100
+    comment_pct = (comment_lines / total_non_blank) * 100
+    return (
+        f"{code_lines} code lines ({code_pct:.1f}%) and "
+        f"{comment_lines} comment lines ({comment_pct:.1f}%) "
+        f"across {report.totals['total_files']} scanned files."
+    )
+
+
+def build_technical_debt_text(report: ProjectReport) -> str:
+    """Format project-wide technical debt items for the GUI."""
+
+    if not report.technical_debt:
+        return "No TODO, FIXME, or BUG markers found."
+    return "\n\n".join(
+        f"{item.tag}  {item.path}:{item.line_number}\n{item.text}"
+        for item in report.technical_debt
+    )
 
 
 def render_markdown(report: ProjectReport) -> str:

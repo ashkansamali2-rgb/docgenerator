@@ -12,6 +12,7 @@ RepoInspector is a local documentation CLI for Python and JavaScript repositorie
 - Includes git author and last-modified metadata per file when git history is available.
 - Aggregates `TODO:`, `FIXME:`, and `BUG:` markers into a project-wide technical debt tracker.
 - Reports LoC metrics per file as code, comment, blank, and total line counts.
+- Supports a `tkinter` dashboard view for repository stats, tech debt, and folder layout.
 - Exports either markdown or JSON from the same analysis engine.
 
 ## Usage
@@ -44,4 +45,10 @@ Write JSON to a custom path:
 
 ```bash
 python -m repoinspector /path/to/project --json --output report.json
+```
+
+Launch the GUI dashboard while still writing the report:
+
+```bash
+python -m repoinspector /path/to/project --gui
 ```

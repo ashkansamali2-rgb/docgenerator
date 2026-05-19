@@ -8,6 +8,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from repoinspector.cli import main
 
@@ -74,6 +75,18 @@ class RepoInspectorCliTests(unittest.TestCase):
             summary = (root / "SUMMARY.md").read_text(encoding="utf-8")
             self.assertIn("Skipped files: `1`", summary)
             self.assertIn("`broken.py` (Python): Unable to parse file", summary)
+
+    def test_gui_flag_launches_dashboard_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            repo_root = self._build_sample_project(root)
+
+            with patch("repoinspector.cli.launch_gui_dashboard", return_value=True) as mock_gui:
+                exit_code = main([str(repo_root), "--gui"])
+
+            self.assertEqual(exit_code, 0)
+            self.assertTrue((repo_root / "SUMMARY.md").exists())
+            mock_gui.assert_called_once()
 
     def _build_sample_project(self, root: Path) -> Path:
         root = root / "sample_repo"
